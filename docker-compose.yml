@@ -1,0 +1,9 @@
+version: '3.8'
+
+services:
+  nightops-app:
+    build: .
+    container_name: nightops-app
+    ports:
+      - "3000:80"  # Mappt Port 3000 am Server auf Port 80 im Container
+    restart: unless-stopped
