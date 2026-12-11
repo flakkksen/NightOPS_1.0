@@ -10,9 +10,10 @@ interface MissionProps {
   setData: React.Dispatch<React.SetStateAction<AppData>>;
   onAssignSlot: (slotId: string, type: 'ARTIST' | 'STAFF') => void;
   onPortalClick: (artistId: number) => void;
+  getPortalLink: (artistId: number) => Promise<string>;
 }
 
-export const Mission: React.FC<MissionProps> = ({ data, setData, onAssignSlot, onPortalClick }) => {
+export const Mission: React.FC<MissionProps> = ({ data, setData, onAssignSlot, onPortalClick, getPortalLink }) => {
   const [selectedDate, setSelectedDate] = useState<string>(data.eventConfig.activeDates?.[0] || data.eventConfig.date);
   const [editingDurationZoneId, setEditingDurationZoneId] = useState<number | null>(null);
 
@@ -129,18 +130,26 @@ export const Mission: React.FC<MissionProps> = ({ data, setData, onAssignSlot, o
       }));
   };
 
-  const copyPortalLink = (artistId: number, artistName: string) => {
-      const mockLink = `${window.location.origin}/?portal=true&e=${data.eventId}&a=${artistId}`;
-      
+  const copyPortalLink = async (artistId: number, artistName: string) => {
+      let link: string;
+      try {
+          // Random, unguessable token per artist and event (created on first use).
+          link = await getPortalLink(artistId);
+      } catch (err) {
+          console.error('Failed to create portal link', err);
+          alert('COULD NOT CREATE PORTAL LINK. CHECK CONNECTION AND TRY AGAIN.');
+          return;
+      }
+
       if (navigator.clipboard && window.isSecureContext) {
-          navigator.clipboard.writeText(mockLink).then(() => {
-              alert(`LINK COPIED FOR: ${artistName}\n${mockLink}`);
+          navigator.clipboard.writeText(link).then(() => {
+              alert(`LINK COPIED FOR: ${artistName}\n${link}`);
           }).catch(() => {
-              prompt(`COPY LINK MANUALLY FOR: ${artistName}`, mockLink);
+              prompt(`COPY LINK MANUALLY FOR: ${artistName}`, link);
           });
       } else {
           // Fallback for non-HTTPS or unsupported browsers
-          prompt(`COPY LINK MANUALLY FOR: ${artistName}`, mockLink);
+          prompt(`COPY LINK MANUALLY FOR: ${artistName}`, link);
       }
   };
 

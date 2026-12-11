@@ -61,6 +61,31 @@ export interface Guest {
     id: string;
     name: string;
     checkedIn: boolean;
+    checkedInAt?: string; // ISO timestamp, from the check-in document
+    checkedInBy?: string; // Door user name, from the check-in document
+}
+
+// Firestore: venues/{venueId}/events/{eventId}/guests/{guestId}
+export interface GuestDoc {
+    name: string;
+    artistId: number;
+    createdAt: string;
+    portalToken?: string; // Token the guest was added with (artist portal), for audit / future rules
+}
+
+// Firestore: venues/{venueId}/events/{eventId}/checkins/{guestId}
+// One document per guest; the doc id equals the guest id, so a double scan cannot create duplicates.
+export interface CheckInDoc {
+    at: string;
+    by: string;
+}
+
+// Firestore: portalTokens/{token}
+export interface PortalTokenDoc {
+    venueId: string;
+    eventId: string;
+    artistId: number;
+    createdAt: string;
 }
 
 export interface Artist {
@@ -104,8 +129,13 @@ export interface EventMeta {
     assignments: Assignments;
     config: EventConfig;
     zones: VenueZone[]; // Snapshot of zones specific to this event
-    guestLists?: Record<number, Guest[]>; // New: ArtistID -> List of Guests specific to this event
     imageUrl?: string;
+    portalTokens?: Record<string, string>; // ArtistID -> random portal token (see PortalTokenDoc)
+}
+
+// Legacy shape: before the split, events (incl. guest lists) were embedded in the venue document.
+export interface LegacyEventMeta extends EventMeta {
+    guestLists?: Record<number, Guest[]>;
 }
 
 export interface VenueProfile {
@@ -115,6 +145,7 @@ export interface VenueProfile {
     capacity: number;
     location: string;
     users: VenueUser[]; // Changed from 'admins' to 'users' to include DOOR staff
+    // Runtime only: loaded from the venues/{venueId}/events subcollection, never written to the venue document.
     events: EventMeta[];
     // Resources & Settings belonging to Venue
     artists: Artist[];
@@ -138,5 +169,8 @@ export interface AppData {
         shiftLength: number;
     };
     ticketConfig: TicketConfig; // Session specific ticket config
-    guestLists: Record<number, Guest[]>; // Session specific guest lists
+    // Read-only view, derived from the guests + checkins subcollections.
+    // Change guests only via the store functions (addGuest / checkInGuest), never via setData.
+    guestLists: Record<number, Guest[]>;
+    portalTokens: Record<string, string>;
 }

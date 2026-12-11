@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { ViewState, AppData, VenueProfile, EventMeta, VenueType, EventConfig, VenueUser } from './types';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { ViewState, AppData, VenueProfile, EventMeta, VenueUser, VenueZone, GuestDoc, CheckInDoc, LegacyEventMeta, PortalTokenDoc } from './types';
 import { Button, Modal } from './components/Shared';
 import { Dashboard } from './components/Dashboard';
 import { Mission } from './components/Mission';
@@ -8,11 +8,13 @@ import { ArtistPortal } from './components/ArtistPortal';
 import { HostAdmin } from './components/HostAdmin';
 import { EventSelection } from './components/EventSelection';
 import { Login } from './components/Login';
-import { LayoutDashboard, CalendarRange, Users, Settings as SettingsIcon, DoorClosed, Globe, ChevronRight, LogOut, ArrowRight, Database, XCircle } from 'lucide-react';
+import { LayoutDashboard, CalendarRange, Settings as SettingsIcon, DoorClosed, Globe, ChevronRight, LogOut, ArrowRight, Database, XCircle } from 'lucide-react';
 
 // FIREBASE IMPORTS
 import { db } from './firebase';
-import { collection, onSnapshot, doc, setDoc, updateDoc, getDocs, writeBatch, getDoc } from 'firebase/firestore';
+import { collection, collectionGroup, onSnapshot, doc, getDoc, writeBatch } from 'firebase/firestore';
+import * as store from './store';
+import { cleanData } from './store';
 
 const INITIAL_VENUES_SEED: VenueProfile[] = [
     { 
@@ -40,7 +42,6 @@ const INITIAL_VENUES_SEED: VenueProfile[] = [
                 status: 'DRAFT',
                 imageUrl: 'https://images.unsplash.com/photo-1545128485-c400e7702796?q=80&w=2070&auto=format&fit=crop',
                 assignments: { artists: {}, staff: {} },
-                guestLists: {}, // Initial empty guest lists
                 zones: [
                     { id: 1, name: 'MAIN_FLOOR', capacity: 1000, active: true, start: '23:00', end: '06:00', type: 'FLOOR', schedule: { '2023-11-24': { active: true, start: '23:00', end: '06:00' } } },
                     { id: 2, name: 'MAIN_BAR', minStaff: 3, active: true, start: '22:00', end: '07:00', type: 'BAR', schedule: { '2023-11-24': { active: true, start: '22:00', end: '07:00' } } }
@@ -67,26 +68,88 @@ const INITIAL_DATA_TEMPLATE: AppData = {
     eventConfig: { name: '', date: '', activeDates: [], ticketPrice: 0, startTime: '', endTime: '' },
     venueDefaults: { slotDuration: 60, shiftLength: 8 },
     ticketConfig: { primaryColor: '#000000', secondaryColor: '#ffffff', textColor: '#ffffff', logoText: 'NIGHTOPS' },
-    guestLists: {} // Initialize
+    guestLists: {}, // Derived from Firestore subcollections
+    portalTokens: {}
 };
 
-// HELPER: Sanitize data for Firestore (Removes undefined)
-const cleanData = (data: any) => {
-    return JSON.parse(JSON.stringify(data));
-};
+type VenueDoc = VenueProfile & { legacyEvents?: LegacyEventMeta[] };
+
+// Snapshot of what this client last wrote to / read from Firestore for the open session.
+// Diffing local state against it lets us write only the fields the user actually changed.
+interface SyncedState {
+    venueId: string;
+    eventId: string;
+    assignments: AppData['assignments'];
+    eventConfig: AppData['eventConfig'];
+    zones: VenueZone[];
+    artists: AppData['artists'];
+    staff: AppData['staff'];
+}
+
+const clone = <T,>(x: T): T => JSON.parse(JSON.stringify(x ?? null));
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const sortEvents = (list: EventMeta[]) => [...list].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+
+// Merge Venue Master Data (Names, Tech Specs) with Event Operational Data (Active, Schedule)
+const mergeZones = (venueZones: VenueZone[], eventZones?: VenueZone[]) =>
+    (venueZones || []).map(venueZone => {
+        const eventZone = eventZones?.find(ez => ez.id === venueZone.id);
+        return {
+            ...venueZone, // Use latest Name, Tech Spec, Capacity from Venue Profile (Source of Truth)
+            active: eventZone ? eventZone.active : false, // Active state is event-specific
+            schedule: eventZone ? eventZone.schedule : {} // Schedule is event-specific
+        };
+    });
+
+const buildSessionData = (venue: VenueProfile, event: EventMeta): AppData => ({
+    eventId: event.id,
+    artists: clone(venue.artists || []),
+    staff: clone(venue.staff || []),
+    zones: mergeZones(venue.zones, event.zones),
+    assignments: event.assignments ? clone(event.assignments) : { artists: {}, staff: {} },
+    eventConfig: {
+        ...event.config,
+        activeDates: event.config.activeDates || [event.config.date]
+    },
+    venueDefaults: {
+        slotDuration: venue.defaultSlotDuration || 60,
+        shiftLength: venue.defaultShiftLength || 8
+    },
+    ticketConfig: venue.ticketConfig || INITIAL_DATA_TEMPLATE.ticketConfig,
+    guestLists: {},
+    portalTokens: event.portalTokens || {}
+});
+
+const syncedFrom = (venueId: string, d: AppData): SyncedState => clone({
+    venueId,
+    eventId: d.eventId,
+    assignments: d.assignments,
+    eventConfig: d.eventConfig,
+    zones: d.zones,
+    artists: d.artists,
+    staff: d.staff,
+});
 
 const App: React.FC = () => {
   const [view, setView] = useState<ViewState>(ViewState.LOGIN);
-  const [venues, setVenues] = useState<VenueProfile[]>([]);
+  const [venueDocs, setVenueDocs] = useState<VenueDoc[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   
   // Auth State
   const [currentUser, setCurrentUser] = useState<VenueUser | null>(null);
   const [currentVenueId, setCurrentVenueId] = useState<string | null>(null);
+
+  // Events of the current venue (venues/{id}/events) and, for the host terminal, of all venues.
+  const [venueEvents, setVenueEvents] = useState<EventMeta[]>([]);
+  const [allEvents, setAllEvents] = useState<Record<string, EventMeta[]>>({});
   
   // App Data State
   const [data, setData] = useState<AppData>(INITIAL_DATA_TEMPLATE);
   const [currentTime, setCurrentTime] = useState(new Date());
+
+  // Live guest list of the open event (guests + checkins subcollections)
+  const [guestDocs, setGuestDocs] = useState<{ id: string; data: GuestDoc }[]>([]);
+  const [checkins, setCheckins] = useState<Record<string, CheckInDoc>>({});
 
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -94,78 +157,53 @@ const App: React.FC = () => {
   
   // Portal State
   const [portalArtistId, setPortalArtistId] = useState<number | null>(null);
-  
-  // Helpers
-  const currentVenue = venues.find(v => v.id === currentVenueId) || null;
+  const [portalToken, setPortalToken] = useState<string | null>(null);
+  const [portalCtx, setPortalCtx] = useState<PortalTokenDoc | null>(null);
+  const [portalError, setPortalError] = useState<string | null>(null);
 
-  // --- FIREBASE SYNC ---
+  const syncedRef = useRef<SyncedState | null>(null);
+  const dataRef = useRef<AppData>(data);
+  dataRef.current = data;
+  const migratingRef = useRef<Set<string>>(new Set());
+  const venueDocsRef = useRef<VenueDoc[]>(venueDocs);
+  venueDocsRef.current = venueDocs;
+
+  // Helpers
+  const venues: VenueProfile[] = useMemo(
+      () => venueDocs.map(v => ({ ...v, events: v.id === currentVenueId ? venueEvents : (allEvents[v.id] || []) })),
+      [venueDocs, venueEvents, allEvents, currentVenueId]
+  );
+  const currentVenue = venues.find(v => v.id === currentVenueId) || null;
+  const isPublicPortal = !currentUser && view === ViewState.ARTIST_PORTAL;
+
+  // --- FIREBASE SYNC: VENUES ---
   useEffect(() => {
-    // Subscribe to Venues Collection
     const unsubscribe = onSnapshot(collection(db, "venues"), (snapshot) => {
-        const venueList = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id })) as VenueProfile[];
-        setVenues(venueList);
+        const list = snapshot.docs.map(d => {
+            const raw = d.data();
+            return { ...raw, id: d.id, events: [], legacyEvents: Array.isArray(raw.events) ? raw.events : undefined } as VenueDoc;
+        });
+        setVenueDocs(list);
         setIsLoading(false);
 
-        // Check for seeding need
+        // Never seed or migrate based on the offline cache: an empty cache on a fresh device
+        // would otherwise overwrite real data once the connection comes back.
+        if (snapshot.metadata.fromCache) return;
+
         if (snapshot.empty) {
             seedDatabase();
-        } else {
-            // CHECK FOR PORTAL ACCESS (QUERY PARAMS)
-            const params = new URLSearchParams(window.location.search);
-            const isPortal = params.get('portal') === 'true';
-            const eventIdParam = params.get('e');
-            const artistIdParam = params.get('a');
-
-            if (isPortal && eventIdParam && artistIdParam) {
-                // Find matching venue and event
-                let foundVenue: VenueProfile | undefined;
-                let foundEvent: EventMeta | undefined;
-
-                for (const v of venueList) {
-                    const e = v.events.find(ev => ev.id === eventIdParam);
-                    if (e) {
-                        foundVenue = v;
-                        foundEvent = e;
-                        break;
-                    }
-                }
-
-                if (foundVenue && foundEvent) {
-                    // Load public session data for portal
-                    const mergedZones = foundVenue.zones.map(venueZone => {
-                        const eventZone = foundEvent?.zones?.find(ez => ez.id === venueZone.id);
-                        return {
-                            ...venueZone,
-                            active: eventZone ? eventZone.active : false,
-                            schedule: eventZone ? eventZone.schedule : {}
-                        };
-                    });
-
-                    const sessionData: AppData = {
-                        eventId: foundEvent.id,
-                        artists: [...(foundVenue.artists || [])],
-                        staff: [...(foundVenue.staff || [])],
-                        zones: mergedZones,
-                        assignments: foundEvent.assignments ? JSON.parse(JSON.stringify(foundEvent.assignments)) : { artists: {}, staff: {} },
-                        eventConfig: {
-                            ...foundEvent.config,
-                            activeDates: foundEvent.config.activeDates || [foundEvent.config.date]
-                        },
-                        venueDefaults: {
-                            slotDuration: foundVenue.defaultSlotDuration || 60,
-                            shiftLength: foundVenue.defaultShiftLength || 8
-                        },
-                        ticketConfig: foundVenue.ticketConfig || INITIAL_DATA_TEMPLATE.ticketConfig,
-                        guestLists: foundEvent.guestLists || {} // Load event-specific guest lists
-                    };
-
-                    setData(sessionData);
-                    setPortalArtistId(parseInt(artistIdParam));
-                    setCurrentVenueId(foundVenue.id); // Enable Syncing Context
-                    setView(ViewState.ARTIST_PORTAL);
-                }
-            }
+            return;
         }
+
+        // One-time move of embedded events into subcollections (see store.migrateLegacyEvents).
+        list.forEach(v => {
+            if (v.legacyEvents && !migratingRef.current.has(v.id)) {
+                migratingRef.current.add(v.id);
+                store.migrateLegacyEvents(v.id, v.legacyEvents)
+                    .catch(err => console.error(`Migration of venue ${v.id} failed`, err))
+                    .finally(() => migratingRef.current.delete(v.id));
+            }
+        });
     }, (error) => {
         console.error("Firebase Error:", error);
         setIsLoading(false);
@@ -178,92 +216,221 @@ const App: React.FC = () => {
       console.log("Seeding Database...");
       const batch = writeBatch(db);
       INITIAL_VENUES_SEED.forEach(v => {
-          const ref = doc(db, "venues", v.id);
-          batch.set(ref, cleanData(v));
+          batch.set(doc(db, "venues", v.id), store.venueForWrite(v));
+          v.events.forEach(e => batch.set(store.eventRef(v.id, e.id), cleanData(e)));
       });
       await batch.commit();
   };
 
-  // --- LOCAL DATA SYNC TO FIRESTORE ---
-  const isInitialMount = useRef(true);
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // --- ARTIST PORTAL: resolve ?portal=<token> ---
+  useEffect(() => {
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get('portal');
+      if (!token) return;
+      if (token === 'true') {
+          // Old guessable link format (?portal=true&e=..&a=..) is no longer accepted.
+          setPortalError('This link is no longer valid. Please ask the venue for a new portal link.');
+          return;
+      }
+      store.resolvePortalToken(token)
+          .then(ctx => {
+              if (!ctx) { setPortalError('This portal link is invalid or has been revoked.'); return; }
+              setPortalToken(token);
+              setPortalCtx(ctx);
+          })
+          .catch(err => {
+              console.error('Portal token lookup failed', err);
+              setPortalError('Could not load the portal. Please check your connection and reload.');
+          });
+  }, []);
 
   useEffect(() => {
-    if (isInitialMount.current) { isInitialMount.current = false; return; }
-    
-    // Sync if we have a valid session context (Venue + Event)
-    // Note: This allows public portal to write back artist updates (Guests/Tech)
-    if (currentVenueId && data.eventId && currentVenue) {
-        if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      if (!portalCtx || currentUser) return;
+      const venue = venueDocs.find(v => v.id === portalCtx.venueId);
+      if (!venue) return;
+      let cancelled = false;
+      getDoc(store.eventRef(portalCtx.venueId, portalCtx.eventId)).then(snap => {
+          if (cancelled) return;
+          if (!snap.exists() || (snap.data() as EventMeta).portalTokens?.[String(portalCtx.artistId)] !== portalToken) {
+              setPortalError('This portal link is invalid or has been revoked.');
+              return;
+          }
+          const event = { ...(snap.data() as EventMeta), id: snap.id };
+          const session = buildSessionData(venue, event);
+          syncedRef.current = syncedFrom(venue.id, session);
+          setData(session);
+          setPortalArtistId(portalCtx.artistId);
+          setCurrentVenueId(venue.id);
+          setView(ViewState.ARTIST_PORTAL);
+      });
+      return () => { cancelled = true; };
+      // Run once per resolved token, as soon as the venue is known.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [portalCtx, venueDocs.length > 0]);
 
-        timeoutRef.current = setTimeout(async () => {
-            try {
-                const venueRef = doc(db, "venues", currentVenueId);
-                
-                // Construct the updated event list
-                const updatedEvents = currentVenue.events.map(e => {
-                    if (e.id === data.eventId) {
-                        return { 
-                            ...e, 
-                            assignments: data.assignments, 
-                            config: data.eventConfig, 
-                            zones: data.zones,
-                            guestLists: data.guestLists // Save Guest Lists to Event
-                        };
-                    }
-                    return e;
-                });
+  // --- FIREBASE SYNC: EVENTS OF CURRENT VENUE ---
+  useEffect(() => {
+      setVenueEvents([]);
+      if (!currentVenueId || isPublicPortal) return;
+      return onSnapshot(store.eventsCol(currentVenueId), snap => {
+          setVenueEvents(sortEvents(snap.docs.map(d => ({ ...(d.data() as EventMeta), id: d.id }))));
+      }, err => console.error('Events subscription failed', err));
+  }, [currentVenueId, isPublicPortal]);
 
-                // Update Firestore
-                await updateDoc(venueRef, cleanData({
-                    artists: data.artists, // Global Artist DB (for wages/tech rider default)
-                    staff: data.staff,     // Global Staff DB
-                    events: updatedEvents
-                }));
-                
-            } catch (err) {
-                console.error("Error syncing to Firestore:", err);
-            }
-        }, 1000); // 1 second debounce
-    }
+  // Host terminal lists events of every venue.
+  useEffect(() => {
+      if (view !== ViewState.HOST_ADMIN) return;
+      return onSnapshot(collectionGroup(db, 'events'), snap => {
+          const grouped: Record<string, EventMeta[]> = {};
+          snap.docs.forEach(d => {
+              const venueId = d.ref.parent.parent?.id;
+              if (!venueId) return;
+              (grouped[venueId] ||= []).push({ ...(d.data() as EventMeta), id: d.id });
+          });
+          Object.keys(grouped).forEach(k => { grouped[k] = sortEvents(grouped[k]); });
+          setAllEvents(grouped);
+      }, err => console.error('Event overview subscription failed', err));
+  }, [view]);
 
-    return () => {
-        if (timeoutRef.current) clearTimeout(timeoutRef.current);
-    };
-  }, [data, currentVenueId, view]);
+  // --- FIREBASE SYNC: OPEN EVENT (meta, guests, check-ins) ---
+  useEffect(() => {
+      setGuestDocs([]);
+      setCheckins({});
+      if (!currentVenueId || !data.eventId) return;
+      const venueId = currentVenueId;
+      const eventId = data.eventId;
+
+      // Apply remote changes to fields this client has not edited locally since the last sync.
+      const unsubEvent = onSnapshot(store.eventRef(venueId, eventId), snap => {
+          if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+          const remote = snap.data() as EventMeta;
+          const synced = syncedRef.current;
+          if (!synced || synced.eventId !== eventId) return;
+          const venue = venueDocsRef.current.find(v => v.id === venueId);
+          const remoteZones = venue ? mergeZones(venue.zones, remote.zones) : synced.zones;
+          const remoteConfig = { ...remote.config, activeDates: remote.config.activeDates || [remote.config.date] };
+          const remoteAssignments = remote.assignments || { artists: {}, staff: {} };
+
+          setData(prev => {
+              if (prev.eventId !== eventId) return prev;
+              const next = { ...prev, portalTokens: remote.portalTokens || {} };
+              if (same(prev.assignments, synced.assignments)) { next.assignments = clone(remoteAssignments); synced.assignments = clone(remoteAssignments); }
+              if (same(prev.eventConfig, synced.eventConfig)) { next.eventConfig = clone(remoteConfig); synced.eventConfig = clone(remoteConfig); }
+              if (same(prev.zones, synced.zones)) { next.zones = clone(remoteZones); synced.zones = clone(remoteZones); }
+              return next;
+          });
+      }, err => console.error('Event subscription failed', err));
+
+      const artistFilter = isPublicPortal && portalArtistId !== null ? portalArtistId : undefined;
+      const unsubGuests = onSnapshot(store.guestsQuery(venueId, eventId, artistFilter), snap => {
+          setGuestDocs(snap.docs.map(d => ({ id: d.id, data: d.data() as GuestDoc })));
+      }, err => console.error('Guest subscription failed', err));
+
+      const unsubCheckins = onSnapshot(store.checkinsCol(venueId, eventId), snap => {
+          const map: Record<string, CheckInDoc> = {};
+          snap.docs.forEach(d => { map[d.id] = d.data() as CheckInDoc; });
+          setCheckins(map);
+      }, err => console.error('Check-in subscription failed', err));
+
+      return () => { unsubEvent(); unsubGuests(); unsubCheckins(); };
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentVenueId, data.eventId, isPublicPortal, portalArtistId]);
+
+  // Remote changes to the venue's artist/staff pools (e.g. tech rider from the artist portal).
+  useEffect(() => {
+      const synced = syncedRef.current;
+      if (!synced || !data.eventId) return;
+      const venue = venueDocs.find(v => v.id === synced.venueId);
+      if (!venue) return;
+      setData(prev => {
+          let next = prev;
+          if (!same(venue.artists || [], synced.artists) && same(prev.artists, synced.artists)) {
+              synced.artists = clone(venue.artists || []);
+              next = { ...next, artists: clone(venue.artists || []) };
+          }
+          if (!same(venue.staff || [], synced.staff) && same(prev.staff, synced.staff)) {
+              synced.staff = clone(venue.staff || []);
+              next = { ...next, staff: clone(venue.staff || []) };
+          }
+          return next;
+      });
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [venueDocs]);
+
+  // --- LOCAL CHANGES -> FIRESTORE (only the fields that changed) ---
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushPending = useCallback(async () => {
+      if (timeoutRef.current) { clearTimeout(timeoutRef.current); timeoutRef.current = null; }
+      const synced = syncedRef.current;
+      const current = dataRef.current;
+      if (!synced || !current.eventId || synced.eventId !== current.eventId) return;
+      const next = syncedFrom(synced.venueId, current);
+      const prev = clone(synced);
+      // Mark as synced before the async writes so remote snapshots don't revert in-flight edits.
+      syncedRef.current = { ...synced, ...next };
+      // Event fields: plain updateDoc, queued by the offline cache if the connection drops.
+      store.patchEventSession(synced.venueId, synced.eventId, prev, next)
+          .catch(err => console.error("Error syncing event to Firestore:", err));
+      // Artist/staff pools use a transaction (needs a connection). On failure, mark the pool as
+      // unsynced again so the next change retries instead of silently dropping the edit.
+      const pools: [keyof Pick<SyncedState, 'artists' | 'staff'>, () => Promise<void>][] = [
+          ['artists', () => store.patchArtists(synced.venueId, prev.artists, next.artists)],
+          ['staff', () => store.patchStaff(synced.venueId, prev.staff, next.staff)],
+      ];
+      await Promise.all(pools.map(async ([key, run]) => {
+          try {
+              await run();
+          } catch (err) {
+              console.error(`Error syncing ${key} to Firestore:`, err);
+              const cur = syncedRef.current;
+              if (cur && cur.eventId === synced.eventId) (cur as any)[key] = prev[key];
+          }
+      }));
+  }, []);
+
+  useEffect(() => {
+    if (!syncedRef.current || !data.eventId) return;
+    if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    timeoutRef.current = setTimeout(() => { flushPending(); }, 600);
+  }, [data, flushPending]);
+
+  // Don't lose the last edit when the tab is closed.
+  useEffect(() => {
+      const onHide = () => { flushPending(); };
+      window.addEventListener('pagehide', onHide);
+      return () => window.removeEventListener('pagehide', onHide);
+  }, [flushPending]);
 
   useEffect(() => {
     const timer = setInterval(() => setCurrentTime(new Date()), 1000);
     return () => clearInterval(timer);
   }, []);
 
-  // --- HANDLERS (UPDATED FOR FIREBASE) ---
+  // View data: session state + live guest list
+  const guestLists = useMemo(() => store.buildGuestLists(guestDocs, checkins), [guestDocs, checkins]);
+  const viewData: AppData = useMemo(() => ({ ...data, guestLists }), [data, guestLists]);
+
+  // --- HANDLERS ---
   const handleCreateVenue = async (newVenue: VenueProfile) => {
-      await setDoc(doc(db, "venues", newVenue.id), cleanData(newVenue));
+      await store.saveVenue(newVenue, false);
   };
 
   const handleUpdateVenue = async (updatedVenue: VenueProfile) => {
-      await setDoc(doc(db, "venues", updatedVenue.id), cleanData(updatedVenue), { merge: true });
+      await store.saveVenue(updatedVenue);
   };
 
   const handleSelectVenue = (venue: VenueProfile) => { setCurrentVenueId(venue.id); setView(ViewState.EVENT_SELECTION); };
   
   const handleCreateEvent = async (meta: EventMeta) => {
-      if(!currentVenue) return;
-      const updatedEvents = [...currentVenue.events, meta];
-      await updateDoc(doc(db, "venues", currentVenue.id), cleanData({ events: updatedEvents }));
+      if(!currentVenueId) return;
+      await store.createEvent(currentVenueId, meta);
   };
   
   const handleDeleteEvent = async (eventId: string) => {
       if(!currentVenueId) return;
       try {
-          // Use current state to filter, instead of fetching separate doc (avoid sync issues)
-          const venue = venues.find(v => v.id === currentVenueId);
-          if (venue) {
-              const updatedEvents = venue.events.filter(e => e.id !== eventId);
-              const venueRef = doc(db, "venues", currentVenueId);
-              await updateDoc(venueRef, cleanData({ events: updatedEvents }));
-          }
+          await store.deleteEvent(currentVenueId, eventId);
       } catch (err) {
           console.error("Failed to delete event", err);
           alert("Error deleting event. Please try again.");
@@ -271,41 +438,15 @@ const App: React.FC = () => {
   };
 
   const handleUpdateEvent = async (updatedEvent: EventMeta) => {
-      if(!currentVenue) return;
-      const updatedEvents = currentVenue.events.map(e => e.id === updatedEvent.id ? updatedEvent : e);
-      await updateDoc(doc(db, "venues", currentVenue.id), cleanData({ events: updatedEvents }));
+      if(!currentVenueId) return;
+      await store.updateEvent(currentVenueId, updatedEvent);
   };
 
-  const handleSelectEvent = (event: EventMeta) => {
+  const handleSelectEvent = async (event: EventMeta) => {
       if(!currentVenue) return;
-
-      // Merge Venue Master Data (Names, Tech Specs) with Event Operational Data (Active, Schedule)
-      const mergedZones = currentVenue.zones.map(venueZone => {
-        const eventZone = event.zones?.find(ez => ez.id === venueZone.id);
-        return {
-            ...venueZone, // Use latest Name, Tech Spec, Capacity from Venue Profile (Source of Truth)
-            active: eventZone ? eventZone.active : false, // Active state is event-specific
-            schedule: eventZone ? eventZone.schedule : {} // Schedule is event-specific
-        };
-      });
-
-      const sessionData: AppData = {
-          eventId: event.id,
-          artists: [...(currentVenue.artists || [])],
-          staff: [...(currentVenue.staff || [])],
-          zones: mergedZones, 
-          assignments: event.assignments ? JSON.parse(JSON.stringify(event.assignments)) : { artists: {}, staff: {} },
-          eventConfig: {
-              ...event.config,
-              activeDates: event.config.activeDates || [event.config.date]
-          },
-          venueDefaults: { 
-              slotDuration: currentVenue.defaultSlotDuration || 60,
-              shiftLength: currentVenue.defaultShiftLength || 8 
-          },
-          ticketConfig: currentVenue.ticketConfig || INITIAL_DATA_TEMPLATE.ticketConfig,
-          guestLists: event.guestLists || {} // Load event-specific guest lists
-      };
+      await flushPending();
+      const sessionData = buildSessionData(currentVenue, event);
+      syncedRef.current = syncedFrom(currentVenue.id, sessionData);
       setData(sessionData);
       
       if (currentUser?.role === 'DOOR') {
@@ -313,6 +454,23 @@ const App: React.FC = () => {
       } else {
           setView(ViewState.DASHBOARD);
       }
+  };
+
+  const handleCheckIn = (guestId: string) => {
+      if (!currentVenueId || !data.eventId) return;
+      store.checkInGuest(currentVenueId, data.eventId, guestId, currentUser?.name || 'DOOR')
+          .catch(err => console.error('Check-in failed', err));
+  };
+
+  const handleAddGuest = (name: string) => {
+      if (!currentVenueId || !data.eventId || portalArtistId === null) return Promise.resolve();
+      return store.addGuest(currentVenueId, data.eventId, portalArtistId, name, isPublicPortal ? portalToken || undefined : undefined);
+  };
+
+  const getPortalLink = async (artistId: number) => {
+      if (!currentVenueId || !data.eventId) throw new Error('No event open');
+      const token = await store.ensurePortalToken(currentVenueId, data.eventId, artistId);
+      return store.portalUrl(token);
   };
 
   const openAssignModal = (slotId: string, type: 'ARTIST' | 'STAFF') => { setAssignContext({ slotId, type }); setIsModalOpen(true); };
@@ -336,18 +494,11 @@ const App: React.FC = () => {
       if(!assignContext) return;
       
       const typeKey = assignContext.type === 'ARTIST' ? 'artists' : 'staff';
-      // Create copy of assignments for that type
-      const newAssignments = { ...data.assignments[typeKey] };
-      // Delete the entry
-      delete newAssignments[assignContext.slotId];
-
-      setData(prev => ({
-          ...prev,
-          assignments: {
-              ...prev.assignments,
-              [typeKey]: newAssignments
-          }
-      }));
+      setData(prev => {
+          const newAssignments = { ...prev.assignments[typeKey] };
+          delete newAssignments[assignContext.slotId];
+          return { ...prev, assignments: { ...prev.assignments, [typeKey]: newAssignments } };
+      });
       setIsModalOpen(false);
   };
   
@@ -398,6 +549,8 @@ const App: React.FC = () => {
   };
 
   const handleLogout = () => {
+      flushPending();
+      syncedRef.current = null;
       setCurrentUser(null);
       setCurrentVenueId(null);
       setData(INITIAL_DATA_TEMPLATE);
@@ -406,7 +559,19 @@ const App: React.FC = () => {
       window.history.pushState({}, document.title, window.location.pathname);
   };
 
-  if (isLoading) {
+
+  if (portalError) {
+      return (
+          <div className="min-h-screen bg-slate-900 flex items-center justify-center flex-col text-white p-6 text-center">
+              <XCircle className="text-rose-500 mb-4" size={40} />
+              <p className="text-sm font-black uppercase tracking-widest mb-2">Portal Access Denied</p>
+              <p className="text-xs text-slate-400 max-w-sm">{portalError}</p>
+          </div>
+      );
+  }
+
+  const awaitingPortal = !currentUser && view !== ViewState.ARTIST_PORTAL && new URLSearchParams(window.location.search).has('portal');
+  if (isLoading || awaitingPortal) {
       return (
           <div className="min-h-screen bg-slate-900 flex items-center justify-center flex-col text-white">
               <div className="w-12 h-12 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin mb-4"></div>
@@ -568,15 +733,16 @@ const App: React.FC = () => {
 
         <main className="flex-grow relative overflow-y-auto overflow-x-hidden p-6">
             {view === ViewState.DASHBOARD && <Dashboard />}
-            {view === ViewState.EVENT && <Mission data={data} setData={setData} onAssignSlot={openAssignModal} onPortalClick={openPortal} />}
-            {view === ViewState.DOOR && <Door data={data} setData={setData} currentUser={currentUser} />}
+            {view === ViewState.EVENT && <Mission data={viewData} setData={setData} onAssignSlot={openAssignModal} onPortalClick={openPortal} getPortalLink={getPortalLink} />}
+            {view === ViewState.DOOR && <Door data={viewData} currentUser={currentUser} onCheckIn={handleCheckIn} />}
             {view === ViewState.ARTIST_PORTAL && portalArtistId && (
                 <ArtistPortal 
                     artistId={portalArtistId} 
-                    data={data} 
+                    data={viewData} 
                     setData={setData} 
                     onBack={() => setView(ViewState.EVENT)}
                     isPublic={!currentUser} // Pass true if no user logged in
+                    onAddGuest={handleAddGuest}
                 />
             )}
         </main>

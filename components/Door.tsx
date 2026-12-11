@@ -6,11 +6,11 @@ import jsQR from 'jsqr';
 
 interface DoorProps {
     data: AppData;
-    setData: React.Dispatch<React.SetStateAction<AppData>>;
     currentUser?: VenueUser | null;
+    onCheckIn: (guestId: string) => void;
 }
 
-export const Door: React.FC<DoorProps> = ({ data, setData, currentUser }) => {
+export const Door: React.FC<DoorProps> = ({ data, currentUser, onCheckIn }) => {
     const [scanning, setScanning] = useState(false);
     const [scanResult, setScanResult] = useState<'idle' | 'success' | 'error'>('idle');
     const [scannedMessage, setScannedMessage] = useState('');
@@ -40,23 +40,10 @@ export const Door: React.FC<DoorProps> = ({ data, setData, currentUser }) => {
         g.id.toLowerCase().includes(searchTerm.toLowerCase())
     );
 
+    // Writes a single check-in document (id = guest id). Other door devices and the
+    // manager see it live; nothing else in the event is touched.
     const handleCheckIn = (guestId: string) => {
-        // Find which artist this guest belongs to
-        const artistIdEntry = Object.entries(data.guestLists).find(([_, list]) => (list as Guest[]).some(g => g.id === guestId));
-        
-        if (artistIdEntry) {
-            const [artistIdStr, list] = artistIdEntry;
-            const guestList = list as Guest[];
-            const artistId = parseInt(artistIdStr);
-            
-            setData(prev => ({
-                ...prev,
-                guestLists: {
-                    ...prev.guestLists,
-                    [artistId]: guestList.map(g => g.id === guestId ? { ...g, checkedIn: true } : g)
-                }
-            }));
-        }
+        onCheckIn(guestId);
     };
 
     // --- REAL SCAN LOGIC ---

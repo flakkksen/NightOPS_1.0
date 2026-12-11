@@ -10,9 +10,10 @@ interface PortalProps {
     setData: React.Dispatch<React.SetStateAction<AppData>>;
     onBack: () => void;
     isPublic?: boolean; // New prop to control visibility of navigation
+    onAddGuest: (name: string) => Promise<unknown>;
 }
 
-export const ArtistPortal: React.FC<PortalProps> = ({ artistId, data, setData, onBack, isPublic = false }) => {
+export const ArtistPortal: React.FC<PortalProps> = ({ artistId, data, setData, onBack, isPublic = false, onAddGuest }) => {
     const artist = data.artists.find(a => a.id === artistId);
     const [guestName, setGuestName] = useState('');
     const [techItem, setTechItem] = useState('');
@@ -134,15 +135,11 @@ export const ArtistPortal: React.FC<PortalProps> = ({ artistId, data, setData, o
 
     const addGuest = () => {
         if (!guestName || spotsLeft <= 0) return;
-        const newGuest = { id: `G-${Date.now()}`, name: guestName.toUpperCase(), checkedIn: false };
-        
-        setData(prev => ({
-            ...prev,
-            guestLists: {
-                ...prev.guestLists,
-                [artistId]: [...(prev.guestLists[artistId] || []), newGuest]
-            }
-        }));
+        // Each guest is its own document, so the artist portal never overwrites door check-ins.
+        onAddGuest(guestName.toUpperCase()).catch(err => {
+            console.error('Failed to add guest', err);
+            alert('COULD NOT ADD GUEST. PLEASE TRY AGAIN.');
+        });
         setGuestName('');
     };
 
